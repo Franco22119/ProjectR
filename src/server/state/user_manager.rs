@@ -15,7 +15,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..hex.len())
@@ -52,6 +52,9 @@ fn verify_password(stored: &str, password: &str) -> bool {
         let (Some(salt), Some(expected)) = (hex_to_bytes(salt_hex), hex_to_bytes(hash_hex)) else {
             return false;
         };
+        if salt.is_empty() || expected.is_empty() {
+            return false;
+        }
         let mut derived = vec![0u8; expected.len()];
         if pbkdf2_hmac(
             password.as_bytes(),
@@ -64,10 +67,12 @@ fn verify_password(stored: &str, password: &str) -> bool {
         {
             return false;
         }
-        memcmp::eq(&derived, &expected)
+        derived.len() == expected.len() && memcmp::eq(&derived, &expected)
     } else {
         // Compatibilidad con registros heredados en texto plano en bdd/user_db.txt
-        memcmp::eq(stored.as_bytes(), password.as_bytes())
+        let stored_bytes = stored.as_bytes();
+        let password_bytes = password.as_bytes();
+        stored_bytes.len() == password_bytes.len() && memcmp::eq(stored_bytes, password_bytes)
     }
 }
 
@@ -109,6 +114,10 @@ impl UserManager {
         let content = read_to_string(&self.path).unwrap_or_default();
 
         for line in content.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
             if let Some((username, password)) = line.split_once(':') {
                 self.users.insert(
                     username.to_string(),
@@ -293,6 +302,69 @@ mod tests {
         assert!(manager.register("bad:user", "1234").is_err());
         assert!(manager.register("bad\nuser", "1234").is_err());
         assert!(manager.register("gooduser", "bad\npass").is_err());
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn test_legacy_login_different_length_does_not_panic() {
+        let path = temp_db_path();
+        cleanup_db(&path);
+        fs::write(&path, "legacy_user:secreto\n").unwrap();
+        let manager = UserManager::new(&path);
+        assert!(manager.login("legacy_user", "123").is_err());
+        assert!(
+            manager
+                .login("legacy_user", "una_contrasena_mucho_mas_larga")
+                .is_err()
+        );
+        assert!(manager.login("legacy_user", "1234567").is_err());
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn test_legacy_login_ok() {
+        let path = temp_db_path();
+        cleanup_db(&path);
+        fs::write(&path, "legacy_user:secreto\n").unwrap();
+        let manager = UserManager::new(&path);
+        let res = manager.login("legacy_user", "secreto");
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap().username, "legacy_user");
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn test_hex_to_bytes_handles_utf8_and_invalid_inputs() {
+        assert_eq!(hex_to_bytes("deadbeef"), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(hex_to_bytes("aéa"), None);
+        assert_eq!(hex_to_bytes("€a"), None);
+        assert_eq!(hex_to_bytes("abc"), None);
+        assert_eq!(hex_to_bytes("zz"), None);
+        assert_eq!(hex_to_bytes("+1"), None);
+    }
+
+    #[test]
+    fn test_verify_password_malformed_pbkdf2_returns_false() {
+        assert!(!verify_password("pbkdf2$$aabb", "1234"));
+        assert!(!verify_password("pbkdf2$aabb$", "1234"));
+        assert!(!verify_password("pbkdf2$aéa$aabb", "1234"));
+        assert!(!verify_password("pbkdf2$sin_separador", "1234"));
+    }
+
+    #[test]
+    fn test_load_from_file_ignores_comments_and_blank_lines() {
+        let path = temp_db_path();
+        cleanup_db(&path);
+        fs::write(
+            &path,
+            "\n   \t  \n# comentario:con_dos_puntos\n   # indentado:pass\nalice:1234\n",
+        )
+        .unwrap();
+        let manager = UserManager::new(&path);
+        assert_eq!(manager.users.len(), 1);
+        assert!(manager.user_exists("alice"));
+        assert!(!manager.user_exists("# comentario"));
+        assert!(!manager.user_exists("   # indentado"));
         cleanup_db(&path);
     }
 }
