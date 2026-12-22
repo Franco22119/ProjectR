@@ -1,0 +1,31 @@
+windows-build:
+    name: Build & Unit Tests (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install native dependencies (OpenCV, LLVM, CMake)
+        shell: pwsh
+        run: |
+          choco install -y opencv llvm cmake --no-progress
+          echo "OPENCV_LINK_LIBS=opencv_world4" >> $env:GITHUB_ENV
+          echo "OPENCV_LINK_PATHS=C:\tools\opencv\build\x64\vc16\lib" >> $env:GITHUB_ENV
+          echo "OPENCV_INCLUDE_PATHS=C:\tools\opencv\build\include" >> $env:GITHUB_ENV
+          echo "C:\tools\opencv\build\x64\vc16\bin" >> $env:GITHUB_PATH
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Check compilation (all targets)
+        run: cargo check --all-targets
+
+      - name: Run unit tests (library)
+        run: cargo test --lib -- --test-threads=1
