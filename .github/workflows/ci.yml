@@ -60,11 +60,29 @@ jobs:
             throw "OpenCV 4.11.0 dll not found after extraction"
           }
 
-      - name: Configure native tools (LLVM, NASM, Strawberry Perl, OpenCV DLL)
+      - name: Configure native tools (CMake, LLVM, NASM, Strawberry Perl, OpenCV DLL)
         run: |
           $ErrorActionPreference = 'Stop'
+          $pathEntries = @()
 
-          # 1. LLVM / libclang (required by opencv-binding-generator)
+          # 1. Modern CMake (must precede Strawberry/Git bundled cmake for VS 2026 support)
+          $cmakeBin = "C:\Program Files\CMake\bin"
+          if (Test-Path "$cmakeBin\cmake.exe") {
+            $pathEntries += $cmakeBin
+            "CMAKE=$cmakeBin\cmake.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+          # 2. Strawberry Perl (must precede Git MSYS perl for openssl-sys vendored; do NOT prepend Strawberry\c\bin)
+          $perlBin = "C:\Strawberry\perl\bin"
+          if (-not (Test-Path "$perlBin\perl.exe")) {
+            choco install strawberryperl -y --no-progress
+          }
+          if (-not (Test-Path "$perlBin\perl.exe")) {
+            throw "Strawberry perl.exe not found in $perlBin"
+          }
+          $pathEntries += $perlBin
+
+          # 3. LLVM / libclang (required by opencv-binding-generator)
           $llvmBin = "C:\Program Files\LLVM\bin"
           if (-not (Test-Path "$llvmBin\libclang.dll")) {
             choco install llvm -y --no-progress
@@ -73,46 +91,35 @@ jobs:
             throw "libclang.dll not found in $llvmBin"
           }
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $pathEntries += $llvmBin
 
-          # 2. NASM (required by openssl-sys vendored / openh264)
-          $nasmBin = $null
+          # 4. NASM (required by openssl-sys vendored / openh264)
+          # Only prepend if not already available on PATH (avoid prepending C:\Strawberry\c\bin)
           $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
-          if ($nasmCmd) {
-            $nasmBin = Split-Path -Parent $nasmCmd.Source
-          } else {
+          if (-not $nasmCmd) {
             choco install nasm -y --no-progress
             if (Test-Path "C:\Program Files\NASM\nasm.exe") {
-              $nasmBin = "C:\Program Files\NASM"
+              $pathEntries += "C:\Program Files\NASM"
             } elseif (Test-Path "$env:LOCALAPPDATA\bin\NASM\nasm.exe") {
-              $nasmBin = "$env:LOCALAPPDATA\bin\NASM"
+              $pathEntries += "$env:LOCALAPPDATA\bin\NASM"
             } else {
               throw "nasm.exe not found after installation"
             }
           }
 
-          # 3. Strawberry Perl (must precede Git MSYS perl for openssl-sys vendored)
-          $perlBin = "C:\Strawberry\perl\bin"
-          if (-not (Test-Path "$perlBin\perl.exe")) {
-            choco install strawberryperl -y --no-progress
-          }
-          if (-not (Test-Path "$perlBin\perl.exe")) {
-            throw "Strawberry perl.exe not found in $perlBin"
-          }
+          # 5. OpenCV runtime DLL directory for cargo test
+          $pathEntries += "C:\opencv\build\x64\vc16\bin"
 
-          # Prepend native tool paths in priority order
-          @(
-            $perlBin
-            $nasmBin
-            $llvmBin
-            "C:\opencv\build\x64\vc16\bin"
-          ) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $pathEntries | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Verify native toolchain
         run: |
+          (Get-Command cmake).Source
+          cmake --version
           (Get-Command perl).Source
           (Get-Command nasm).Source
-          (Get-Command cmake).Source
           Write-Host "LIBCLANG_PATH=$env:LIBCLANG_PATH"
+          Write-Host "CMAKE=$env:CMAKE"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
