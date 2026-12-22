@@ -27,6 +27,7 @@ Desktop.ini
 
 # IDE local files (keep launch templates if shared)
 .idea/
+/graphify-out
 
 # Local documents
 *.pdf
