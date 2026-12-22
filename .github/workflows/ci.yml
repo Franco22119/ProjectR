@@ -26,6 +26,7 @@ jobs:
       OPENCV_LINK_PATHS: C:\opencv\build\x64\vc16\lib
       OPENCV_LINK_LIBS: opencv_world4110
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      OPENCV_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
 
     steps:
       - name: Checkout repository
