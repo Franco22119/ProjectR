@@ -8,7 +8,7 @@ Guía verificada de pruebas unitarias, de integración, seguridad y rendimiento 
 
 | Suite | Cantidad | Estado verificado (Windows MSVC) |
 |---|---|---|
-| Tests unitarios (`cargo test --lib -- --test-threads=1`) | **133** (132 en corrida completa + `test_dtls_client_retries_when_server_starts_late` agregado después) | ✅ Todos pasan (`0 failed`) |
+| Tests unitarios (`cargo test --lib -- --test-threads=1`) | **138** (133 base + 5 tests de regresión A-01 en `user_manager.rs`) | ✅ Verificados por área en PR #10 (`user_manager`: 12/12, `server`: 34/34, `protocol`: 13/13, `security`: 10/10, `srtp`: 5/5; `0 failed`) |
 | `tests/handler_rtp_rtcp.rs` | 1 | ✅ `ok` (1.02 s) |
 | `tests/ice_integration.rs` | 1 | ✅ `ok` (1.63 s) |
 | `tests/test_de_integracion_audio.rs` | 1 | ✅ `ok` (0.22–0.24 s) |
@@ -35,6 +35,7 @@ Guía verificada de pruebas unitarias, de integración, seguridad y rendimiento 
 - **Servidor de señalización**:
   - `test_unauthenticated_commands_rejected_401` (`connection_handler.rs`).
   - `test_rejects_injection_chars` y verificación PBKDF2 (`user_manager.rs`).
+  - Regresión A-01 en `user_manager.rs` (Issue #9 / PR #10): `test_legacy_login_different_length_does_not_panic`, `test_legacy_login_ok`, `test_hex_to_bytes_handles_utf8_and_invalid_inputs`, `test_verify_password_malformed_pbkdf2_returns_false` y `test_load_from_file_ignores_comments_and_blank_lines`.
   - `parse_rejects_excessive_nesting_depth` (`parser_json.rs`).
 - **Configuración**:
   - `test_config_from_file` (`config.rs`, verifica ausencia de comillas literales en `[sdp]` e `[ice]`).
