@@ -1,0 +1,3 @@
+# Formato: username:pbkdf2$<salt_hex>$<hash_hex>
+# El archivo real bdd/user_db.txt está en .gitignore y se genera al registrar usuarios.
+# Los usuarios también pueden registrarse desde la pantalla "Registrarse" del cliente.

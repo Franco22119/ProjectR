@@ -1,0 +1,32 @@
+# Build artifacts
+/target/
+*.pdb
+
+# Local environment config (machine-specific paths)
+/.cargo/config.toml
+
+# Logs and runtime data
+/logs/
+/received_files/
+*.log
+
+# Private keys, certificates & local user DB (NEVER commit secrets!)
+/certs/*.key
+/certs/*.crt
+/certs/*.pem
+/bdd/user_db.txt
+*_user_db_*.txt
+test_user_db.txt
+bdd_test.txt
+test.txt
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE local files (keep launch templates if shared)
+.idea/
+
+# Local documents
+*.pdf
