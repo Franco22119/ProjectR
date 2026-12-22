@@ -78,17 +78,3 @@ $tc.Connected  # Debe ser True
 $tc.Close()
 Stop-Process -Id $p.Id -Force
 ```
-
----
-
-## 4. A desarrollar
-
-No existe todavía información o automatización para:
-
-- [ ] Tests unitarios para `src/app/ui/**`, `screens/**`, `server_manager.rs` y `src/server/messages/*`.
-- [ ] Test automatizado end-to-end de **2 clientes reales en llamada 1 vs 1** (incluyendo captura/envío de audio, video y corte ordenado).
-- [ ] Test automatizado de transferencia de archivos SCTP sobre DTLS (verificando hash SHA-256 del archivo recibido y ausencia de deadlocks).
-- [ ] Pruebas de carga / latencia / jitter y perfilado de memoria/CPU en 720p@30fps y 1080p@60fps.
-- [ ] Validación de fidelidad de audio real (actualmente `test_de_integracion_audio` solo imprime RMS).
-- [ ] Pipeline de CI automatizado en GitHub Actions con runners Linux/Windows y cámara/audio virtuales.
-- [ ] Actualización de doctests antiguos en `src/components/connecting/agent.rs` (aún muestran firmas viejas de 1 argumento).
