@@ -29,8 +29,149 @@ use crate::server::state::user_manager::UserManager;
 use std::sync::mpsc::RecvTimeoutError;
 
 const MAX_LINE_BYTES: usize = 65_536;
-const AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const UNAUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const UNAUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLineOutcome {
+    Line(String),
+    Eof,
+    WouldBlock,
+    TooLong,
+    InvalidUtf8,
+}
+
+/// Completa el handshake TLS con un deadline global para mitigar slowloris.
+fn complete_tls_handshake(
+    tls_conn: &mut rustls::ServerConnection,
+    tcp_stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<(), ServerError> {
+    let deadline = Instant::now() + timeout;
+
+    while tls_conn.is_handshaking() || tls_conn.wants_write() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ServerError::TLSHandshakeFailed(
+                "Timeout global de handshake TLS".to_string(),
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(ServerError::TLSHandshakeFailed(
+                "Timeout global de handshake TLS".to_string(),
+            ));
+        }
+
+        let _ = tcp_stream.set_read_timeout(Some(remaining));
+        let _ = tcp_stream.set_write_timeout(Some(remaining));
+
+        if tls_conn.wants_write() {
+            match tls_conn.write_tls(tcp_stream) {
+                Ok(_) => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(ServerError::TLSHandshakeFailed(
+                            "Timeout global de handshake TLS".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(ServerError::TLSHandshakeFailed(e.to_string())),
+            }
+        }
+
+        if tls_conn.wants_read() {
+            match tls_conn.read_tls(tcp_stream) {
+                Ok(0) => {
+                    return Err(ServerError::TLSHandshakeFailed(
+                        "EOF inesperado durante handshake TLS".to_string(),
+                    ));
+                }
+                Ok(_) => {
+                    if let Err(e) = tls_conn.process_new_packets() {
+                        let _ = tls_conn.write_tls(tcp_stream);
+                        return Err(ServerError::TLSHandshakeFailed(e.to_string()));
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(ServerError::TLSHandshakeFailed(
+                            "Timeout global de handshake TLS".to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(ServerError::TLSHandshakeFailed(e.to_string())),
+            }
+            continue;
+        }
+
+        return Err(ServerError::TLSHandshakeFailed(
+            "Estado inesperado en handshake TLS".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Lee hasta `\n` acotando memoria en bytes durante la lectura y preservando parciales.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<ReadLineOutcome, io::Error> {
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(data) => data,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Ok(ReadLineOutcome::WouldBlock);
+            }
+            Err(e) => return Err(e),
+        };
+
+        if available.is_empty() {
+            buf.clear();
+            return Ok(ReadLineOutcome::Eof);
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                buf.clear();
+                return Ok(ReadLineOutcome::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            let raw = std::mem::take(buf);
+            return match String::from_utf8(raw) {
+                Ok(s) => Ok(ReadLineOutcome::Line(s)),
+                Err(_) => Ok(ReadLineOutcome::InvalidUtf8),
+            };
+        }
+
+        let n = available.len();
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if n > remaining {
+            reader.consume(n);
+            buf.clear();
+            return Ok(ReadLineOutcome::TooLong);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+}
 
 /// Garantiza limpieza de sesión y notificación al par incluso en salidas por error.
 struct SessionGuard {
@@ -74,16 +215,10 @@ pub fn handle_connection(
     tls_config: Arc<RustlsServerConfig>,
     logger: Sender<LogMessage>,
 ) -> Result<(), GeneralError> {
-    // Timeout acotado para evitar slowloris durante el handshake TLS
-    let _ = tcp_stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = tcp_stream.set_write_timeout(Some(Duration::from_secs(10)));
-
     let mut tls_conn =
         rustls::ServerConnection::new(tls_config).map_err(|e| ServerError::Other(e.to_string()))?;
 
-    tls_conn
-        .complete_io(&mut tcp_stream)
-        .map_err(|e| ServerError::TLSHandshakeFailed(e.to_string()))?;
+    complete_tls_handshake(&mut tls_conn, &mut tcp_stream, TLS_HANDSHAKE_TIMEOUT)?;
 
     // Timeout corto para multiplexar lectura y cola de mensajes salientes
     let _ = tcp_stream.set_read_timeout(Some(Duration::from_millis(50)));
@@ -102,7 +237,7 @@ pub fn handle_connection(
 
     let mut last_msg = Instant::now();
     // Mantener el buffer fuera del loop para preservar lecturas parciales entre timeouts
-    let mut line = String::new();
+    let mut line_buf = Vec::new();
 
     loop {
         let idle_limit = if guard.as_deref().is_some() {
@@ -136,23 +271,24 @@ pub fn handle_connection(
                 .map_err(|e| ServerError::Other(e.to_string()))?;
         }
 
-        match reader.read_line(&mut line) {
-            Ok(0) => {
+        match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+            Ok(ReadLineOutcome::Eof) => {
                 log_info(&logger, "Cliente desconectado");
                 break;
             }
-            Ok(_) => {
-                if line.len() > MAX_LINE_BYTES {
-                    log_error(&logger, "Mensaje excede tamaño máximo permitido");
-                    break;
-                }
-                if !line.ends_with('\n') {
-                    continue;
-                }
+            Ok(ReadLineOutcome::TooLong) => {
+                log_error(&logger, "Mensaje excede tamaño máximo permitido");
+                break;
+            }
+            Ok(ReadLineOutcome::InvalidUtf8) => {
+                log_error(&logger, "Mensaje con UTF-8 inválido");
+                break;
+            }
+            Ok(ReadLineOutcome::WouldBlock) => {}
+            Ok(ReadLineOutcome::Line(line)) => {
                 last_msg = Instant::now();
                 let trimmed = line.trim_end();
                 if trimmed.is_empty() {
-                    line.clear();
                     continue;
                 }
 
@@ -160,7 +296,6 @@ pub fn handle_connection(
                     Ok(m) => m,
                     Err(e) => {
                         log_error(&logger, &format!("Mensaje JSON inválido: {:?}", e));
-                        line.clear();
                         let err_resp = Message {
                             header: Header {
                                 msg_type: MsgType::Error,
@@ -178,7 +313,6 @@ pub fn handle_connection(
                         continue;
                     }
                 };
-                line.clear();
 
                 let mut response = procesar_mensaje(
                     msg.clone(),
@@ -244,15 +378,6 @@ pub fn handle_connection(
                 writer
                     .flush()
                     .map_err(|e| ServerError::Other(e.to_string()))?;
-            }
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                if line.len() > MAX_LINE_BYTES {
-                    log_error(&logger, "Mensaje parcial excede tamaño máximo permitido");
-                    break;
-                }
             }
             Err(e) => {
                 log_info(&logger, &format!("Error de lectura en conexión: {}", e));
@@ -389,5 +514,179 @@ mod tests {
             let resp = procesar_mensaje(msg, &um, &sm, None, log_tx.clone()).unwrap();
             assert_eq!(resp.header.status, Some(401));
         }
+    }
+
+    struct ChunkedReader {
+        chunks: std::collections::VecDeque<Result<Vec<u8>, io::ErrorKind>>,
+    }
+
+    impl io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.chunks.pop_front() {
+                Some(Ok(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.chunks.push_front(Ok(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(kind)) => Err(io::Error::from(kind)),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn test_idle_timeouts_unauth_shorter_than_auth() {
+        assert!(UNAUTH_IDLE_TIMEOUT < AUTH_IDLE_TIMEOUT);
+    }
+
+    #[test]
+    fn test_read_bounded_line_valid_and_fragmented() {
+        use std::collections::VecDeque;
+
+        let mock = ChunkedReader {
+            chunks: VecDeque::from([
+                Ok(b"{\"msg\":\"caf\xc3".to_vec()),
+                Err(io::ErrorKind::WouldBlock),
+                Ok(b"\xa9\"}\nsegunda\n".to_vec()),
+            ]),
+        };
+        let mut reader = BufReader::new(mock);
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 64).unwrap(),
+            ReadLineOutcome::WouldBlock
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 64).unwrap(),
+            ReadLineOutcome::Line("{\"msg\":\"café\"}\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 64).unwrap(),
+            ReadLineOutcome::Line("segunda\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 64).unwrap(),
+            ReadLineOutcome::Eof
+        );
+    }
+
+    #[test]
+    fn test_read_bounded_line_rejects_oversized_without_newline() {
+        let oversized = vec![b'a'; 128];
+        let mut reader = BufReader::new(oversized.as_slice());
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            ReadLineOutcome::TooLong
+        );
+        assert!(buf.len() <= 32);
+
+        let mut exact = vec![b'x'; 31];
+        exact.push(b'\n');
+        let mut exact_reader = BufReader::new(exact.as_slice());
+        let mut exact_buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut exact_reader, &mut exact_buf, 32).unwrap(),
+            ReadLineOutcome::Line(String::from_utf8(exact).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_read_bounded_line_invalid_utf8_no_panic() {
+        let data = [0xffu8, 0xfe, b'\n'];
+        let mut reader = BufReader::new(data.as_slice());
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            ReadLineOutcome::InvalidUtf8
+        );
+    }
+
+    #[test]
+    fn test_tls_handshake_global_timeout_slowloris() {
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::PKey;
+        use openssl::rsa::Rsa;
+        use openssl::x509::{X509, X509NameBuilder};
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder
+            .set_not_before(Asn1Time::days_from_now(0).unwrap().as_ref())
+            .unwrap();
+        builder
+            .set_not_after(Asn1Time::days_from_now(1).unwrap().as_ref())
+            .unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert_der = CertificateDer::from(builder.build().to_der().unwrap());
+        let key_pem = pkey.private_key_to_pem_pkcs8().unwrap();
+        let mut key_reader = BufReader::new(&key_pem[..]);
+        let key_der = PrivateKeyDer::from_pem_reader(&mut key_reader).unwrap();
+
+        let tls_config = Arc::new(
+            RustlsServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+        );
+        let mut tls_conn = rustls::ServerConnection::new(tls_config).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            for _ in 0..15 {
+                if stream.write_all(&[0x16]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let res = complete_tls_handshake(
+            &mut tls_conn,
+            &mut server_stream,
+            Duration::from_millis(200),
+        );
+        let elapsed = start.elapsed();
+
+        drop(server_stream);
+        let _ = client.join();
+
+        assert!(
+            matches!(res, Err(ServerError::TLSHandshakeFailed(_))),
+            "Se esperaba TLSHandshakeFailed, se obtuvo: {:?}",
+            res
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "El handshake tardó demasiado: {:?}",
+            elapsed
+        );
     }
 }
